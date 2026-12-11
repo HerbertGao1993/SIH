@@ -402,6 +402,12 @@
     <Content Include="icon2.ico" />
     <None Include="Resources\Mounting.JPG" />
   </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Calib\Calib.csproj">
+      <Project>{b21f7789-1858-4cab-b1f3-c403209456e1}</Project>
+      <Name>Calib</Name>
+    </ProjectReference>
+  </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
   <PropertyGroup>
     <PostBuildEvent>cd $(TargetDir)

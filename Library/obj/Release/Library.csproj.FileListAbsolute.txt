@@ -101,4 +101,3 @@ D:\Visual Studio 2015\Projects\存图助手标准版_Code Repo\Library\obj\Relea
 D:\Visual Studio 2015\Projects\存图助手标准版_Code Repo\Library\obj\Release\Library.csproj.CopyComplete
 D:\Visual Studio 2015\Projects\存图助手标准版_Code Repo\Library\obj\Release\Library.dll
 D:\Visual Studio 2015\Projects\存图助手标准版_Code Repo\Library\obj\Release\Library.pdb
-D:\Visual Studio 2015\Projects\存图助手标准版_Code Repo\Library\obj\Release\Library.csproj.AssemblyReference.cache

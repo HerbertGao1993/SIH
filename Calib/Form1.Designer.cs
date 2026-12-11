@@ -29,6 +29,7 @@ namespace Calib
         /// </summary>
         private void InitializeComponent()
         {
+            System.ComponentModel.ComponentResourceManager resources = new System.ComponentModel.ComponentResourceManager(typeof(Form1));
             this.SelectImageBtn1 = new System.Windows.Forms.Button();
             this.StaCombo = new System.Windows.Forms.ComboBox();
             this.label5 = new System.Windows.Forms.Label();
@@ -577,6 +578,7 @@ namespace Calib
             this.Controls.Add(this.StaCombo);
             this.Controls.Add(this.label5);
             this.Controls.Add(this.SelectImageBtn1);
+            this.Icon = ((System.Drawing.Icon)(resources.GetObject("$this.Icon")));
             this.Name = "Form1";
             this.Text = "Form1";
             this.FormClosing += new System.Windows.Forms.FormClosingEventHandler(this.Form1_FormClosing);

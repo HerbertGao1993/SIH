@@ -490,4 +490,5 @@ D:\Visual Studio 2015\Projects\存图助手标准版_Code Repo\Calib\obj\x64\Rel
 D:\Visual Studio 2015\Projects\存图助手标准版_Code Repo\Calib\obj\x64\Release\Calib.csproj.CopyComplete
 D:\Visual Studio 2015\Projects\存图助手标准版_Code Repo\Calib\obj\x64\Release\Calib.exe
 D:\Visual Studio 2015\Projects\存图助手标准版_Code Repo\Calib\obj\x64\Release\Calib.pdb
-D:\Visual Studio 2015\Projects\存图助手标准版_Code Repo\Calib\obj\x64\Release\Calib.csproj.AssemblyReference.cache
+D:\Visual Studio 2015\Projects\存图助手标准版_Code Repo\Calib\bin\x64\Release\MathNet.Numerics.dll
+D:\Visual Studio 2015\Projects\存图助手标准版_Code Repo\Calib\bin\x64\Release\MathNet.Numerics.xml

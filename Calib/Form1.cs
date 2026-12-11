@@ -1199,9 +1199,16 @@ namespace Calib
                     }
                     else
                     {
-                        if (slxResult != null)
+                        try
                         {
-                            SLXCalibrationResult.SaveToFile(slxResult, path);
+                            if (slxResult != null)
+                            {
+                                SLXCalibrationResult.SaveToFile(slxResult, path);
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            MessageBox.Show(StaCombo.Text + "标定结果保存失败\r\n" + ex.StackTrace, "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
                         }
                     }
                 }

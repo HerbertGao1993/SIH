@@ -22,6 +22,7 @@ using System.Web;
 using System.Windows.Forms;
 using System.Runtime.InteropServices;
 using Microsoft.Win32;
+using Calib;
 #if FEATURE_VPRO
 using Cognex.VisionPro;
 using Cognex.VisionPro.ToolBlock;
@@ -37,7 +38,9 @@ namespace 存图助手标准版
 {
     public partial class MainForm : Form
     {
+        private static readonly SemaphoreSlim _stitchSemaphore = new SemaphoreSlim(1, 1);
         private GridSetting gs = new GridSetting();
+        internal double SLX_BS_DPI = 0.25;
         internal int GRImgQuality = 90;
         internal int NRImgQuality = 50;
         internal long GRImgQualitylong = 90L;
@@ -205,6 +208,7 @@ namespace 存图助手标准版
         // -------- Step 3. Loading a model to the device --------
         static CompiledModel compiled_model = null;
 #endif
+        private readonly static Object SLXStitchLock = new object();
         private readonly static Object YOLOLock = new object();
         private readonly static Object TBLock = new object();
         private readonly static Object hWndLock = new object();
@@ -225,7 +229,7 @@ namespace 存图助手标准版
         private int[] ol03 = { 0, 0, 0, 0, 0, 0 };
         private int[] ol04 = { 0, 0, 0, 0, 0, 0 };
         //EncoderParameters ep = new EncoderParameters(1);
-        EncoderParameters epbottom = new EncoderParameters(1);
+        
         private Calib cal = new Calib();
         private static double[] defaulthomo = { 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0 };
         //private static Mat defaultMat = new Mat(3, 3, MatType.CV_64FC1, defaulthomo);
@@ -234,6 +238,10 @@ namespace 存图助手标准版
         private Mat[] HomographySta2 = new Mat[5] { defaultMat, defaultMat, defaultMat, defaultMat, defaultMat };
         private Mat[] HomographySta3 = new Mat[5] { defaultMat, defaultMat, defaultMat, defaultMat, defaultMat };
         private Mat[] HomographySta4 = new Mat[5] { defaultMat, defaultMat, defaultMat, defaultMat, defaultMat };
+        private SLXCalibrationResult slxResult1 = null;
+        private SLXCalibrationResult slxResult2 = null;
+        private SLXCalibrationResult slxResult3 = null;
+        private SLXCalibrationResult slxResult4 = null;
         private bool SCADAflag = true;
         private bool allowChinese = false;
         internal static string AdminUser;
@@ -1781,6 +1789,7 @@ namespace 存图助手标准版
             try
             {
                 InitializeComponent();
+                ThreadPool.SetMinThreads(200, 200);
                 imgLockPSW = readPSW();
                 imgLockIV = readIV();
                 PowerOnTime = DateTime.Now;
@@ -1791,7 +1800,7 @@ namespace 存图助手标准版
                 //bool falgg = ind.IsHandleCreated;
                 cal.Hide();
                 //ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 70L);
-                epbottom.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 90L);
+                //epbottom.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 90L);
                 bool f = File.Exists(Application.StartupPath + "\\ToolBlock.vpp");
                 //MessageBox.Show(Application.StartupPath + "\\ToolBlock.vpp", f.ToString(), MessageBoxButtons.OK, MessageBoxIcon.Error);
 #if FEATURE_VPRO
@@ -1893,6 +1902,10 @@ namespace 存图助手标准版
                 ReadBottomCalib(HomographySta2, ol02, bottomcal_path_2);
                 ReadBottomCalib(HomographySta3, ol03, bottomcal_path_3);
                 ReadBottomCalib(HomographySta4, ol04, bottomcal_path_4);
+                slxResult1 = SLXCalibrationResult.LoadFromFile(bottomcal_path_1);
+                slxResult2 = SLXCalibrationResult.LoadFromFile(bottomcal_path_2);
+                slxResult3 = SLXCalibrationResult.LoadFromFile(bottomcal_path_3);
+                slxResult4 = SLXCalibrationResult.LoadFromFile(bottomcal_path_4);
                 ReadCalib(cal1_1, cal_path1_1);
                 ReadCalib(cal2_1, cal_path2_1);
                 ReadCalib(cal3_1, cal_path3_1);
@@ -2200,6 +2213,14 @@ namespace 存图助手标准版
                             ConfigurationManager.RefreshSection("appSettings");
                         }
                         catch { }
+                    }
+                    try
+                    {
+                        SLX_BS_DPI = Convert.ToDouble(ConfigurationManager.AppSettings["SLX_BS_DPI"]);
+                    }
+                    catch
+                    {
+                        SLX_BS_DPI = 0.25;
                     }
                     try
                     {
@@ -6883,8 +6904,23 @@ namespace 存图助手标准版
             }
             catch (Exception ex) { }
         }
-        private bool HandlePic(BottomStitchObject obj, int btncamcount, ArrayList LogContentArray, string StationName, string GroupID, int[] ol, long Timeout)
+        private bool HandlePic(BottomStitchObject obj, int btncamcount, ArrayList LogContentArray, string StationName, string GroupID, int[] ol, long Timeout, out long read_time, out long oper_time, out long save_time, out long wait_time)
         {
+            read_time = 0;
+            oper_time = 0;
+            save_time = 0;
+            wait_time = 0;
+            if (btncamcount == 0 || btncamcount == 1)
+            {
+                return true;
+            }
+            Stopwatch sw = new Stopwatch();
+            
+            Mat SLX01 = null;
+            Mat SLX02 = null;
+            Mat SLX03 = null;
+            List<Mat> SLXmat = new List<Mat>(3);
+            double meshSize = 0.5;
             DateTime Now = DateTime.Now;
             bool flag = false;
             Mat BT01mat = null;
@@ -6907,334 +6943,107 @@ namespace 存图助手标准版
             Mat[] H = HomographySta1;
             string logcontent = "";
             string CurrentImageName = "";
+            SLXCalibrationResult slxCalib = slxResult1;
+            EncoderParameters epbottom = new EncoderParameters(1);
+            int BTImgQuality = GRImgQuality;
+            if (obj.Result == "NR")
+            {
+                epbottom.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, NRImgQualitylong);
+                BTImgQuality = NRImgQuality;
+            }
+            else
+            {
+                epbottom.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, GRImgQualitylong);
+                BTImgQuality = GRImgQuality;
+            }
             if (obj.StationName == "1")
             {
+                slxCalib = slxResult1;
                 H = HomographySta1;
             }
             else if (obj.StationName == "2")
             {
+                slxCalib = slxResult2;
                 H = HomographySta2;
             }
             else if (obj.StationName == "3")
             {
+                slxCalib = slxResult3;
                 H = HomographySta3;
             }
             else if (obj.StationName == "4")
             {
+                slxCalib = slxResult4;
                 H = HomographySta4;
             }
             else
             {
+                slxCalib = slxResult1;
                 H = HomographySta1;
             }
             try
             {
-                //BT01
-                Mat[] BT01raw = { null, null, null, null };
-                int BT01col = 0;
-                int BT01row = ol[0];
-                int endid01 = -1;
-                int currow01 = 0;
-                try
+                Mat[] BTmat = { null, null, null, null, null, null };
+                sw.Start();
+                if (btncamcount <= 3)
                 {
-                    for (int i1 = 0; i1 < obj.BT01.Count; i1++)
+                    if (slxCalib != null)
                     {
-                        if (obj.BT01[i1] != null)
+                        if (obj.BT01[0] != null)
                         {
-                            BT01raw[i1] = Cv2.ImRead(obj.BT01[i1].FullName, ImreadModes.Grayscale);
-                            if (BT01raw[i1] != null)
-                            {
-                                if (!BT01raw[i1].Empty())
-                                {
-                                    BT01row += BT01raw[i1].Rows;
-                                    BT01row -= ol[0];
-                                    BT01col = Math.Max(BT01col, BT01raw[i1].Cols);
-                                    endid01 = i1;
-                                }
-                                else
-                                {
-                                    break;
-                                }
-                            }
-                            else
-                            {
-                                break;
-                            }
+                            SLX01 = Cv2.ImRead(obj.BT01[0].FullName, ImreadModes.Grayscale);
+                            SLXmat.Add(SLX01);
                         }
                         else
                         {
-                            break;
+                            SLXmat.Add(null);
                         }
-                    }
-                    if (endid01 > -1)
-                    {
-                        if (BT01raw[0] != null)
+                        if (obj.BT02[0] != null)
                         {
-                            BT01mat = new Mat(BT01row, BT01col, MatType.CV_8UC1, new Scalar(0));
-                            BT01mat[0, BT01raw[0].Rows, 0, BT01raw[0].Cols] = BT01raw[0];
-                            currow01 = BT01raw[0].Rows;
-                            for (int ii1 = 1; ii1 <= endid01; ii1++)
-                            {
-                                if (BT01raw[ii1] != null)
-                                {
-                                    BT01mat[currow01, currow01 + BT01raw[ii1].Rows - ol[0], 0, BT01raw[ii1].Cols] = BT01raw[ii1][ol[0], BT01raw[ii1].Rows, 0, BT01raw[ii1].Cols];
-                                    currow01 += BT01raw[ii1].Rows - ol[0];
-                                }
-                                else
-                                {
-                                    break;
-                                }
-                            }
-                        }
-                    }   
-                }
-                catch (Exception ex) { }
-                finally
-                {
-                    for (int iii1 = 0; iii1 < BT01raw.Length; iii1++)
-                    {
-                        if (BT01raw[iii1] != null)
-                        {
-                            BT01raw[iii1].Dispose();
-                        }
-                    }
-                }
-                //BT02
-                Mat[] BT02raw = { null, null, null, null };
-                int BT02col = 0;
-                int BT02row = ol[1];
-                int endid02 = -1;
-                int currow02 = 0;
-                try
-                {
-                    for (int i2 = 0; i2 < obj.BT02.Count; i2++)
-                    {
-                        if (obj.BT02[i2] != null)
-                        {
-                            BT02raw[i2] = Cv2.ImRead(obj.BT02[i2].FullName, ImreadModes.Grayscale);
-                            if (BT02raw[i2] != null)
-                            {
-                                if (!BT02raw[i2].Empty())
-                                {
-                                    BT02row += BT02raw[i2].Rows;
-                                    BT02row -= ol[1];
-                                    BT02col = Math.Max(BT02col, BT02raw[i2].Cols);
-                                    endid02 = i2;
-                                }
-                                else
-                                {
-                                    break;
-                                }
-                            }
-                            else
-                            {
-                                break;
-                            }
+                            SLX02 = Cv2.ImRead(obj.BT02[0].FullName, ImreadModes.Grayscale);
+                            SLXmat.Add(SLX02);
                         }
                         else
                         {
-                            break;
+                            SLXmat.Add(null);
                         }
-                    }
-                    if (endid02 > -1)
-                    {
-                        if (BT02raw[0] != null)
+                        if (slxCalib.Cameras[2] != null)
                         {
-                            BT02mat = new Mat(BT02row, BT02col, MatType.CV_8UC1, new Scalar(0));
-                            BT02mat[0, BT02raw[0].Rows, 0, BT02raw[0].Cols] = BT02raw[0];
-                            currow02 = BT02raw[0].Rows;
-                            for (int ii2 = 1; ii2 <= endid02; ii2++)
+                            if (obj.BT03[0] != null)
                             {
-                                if (BT02raw[ii2] != null)
-                                {
-                                    BT02mat[currow02, currow02 + BT02raw[ii2].Rows - ol[1], 0, BT02raw[ii2].Cols] = BT02raw[ii2][ol[1], BT02raw[ii2].Rows, 0, BT02raw[ii2].Cols];
-                                    currow02 += BT02raw[ii2].Rows - ol[1];
-                                }
-                                else
-                                {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    
-                }
-                catch (Exception ex) { }
-                finally
-                {
-                    for (int iii2 = 0; iii2 < BT02raw.Length; iii2++)
-                    {
-                        if (BT02raw[iii2] != null)
-                        {
-                            BT02raw[iii2].Dispose();
-                        }
-                    }
-                }
-                //BT03
-                Mat[] BT03raw = { null, null, null, null };
-                int BT03col = 0;
-                int BT03row = ol[2];
-                int endid03 = -1;
-                int currow03 = 0;
-                try
-                {
-                    for (int i3 = 0; i3 < obj.BT03.Count; i3++)
-                    {
-                        if (obj.BT03[i3] != null)
-                        {
-                            BT03raw[i3] = Cv2.ImRead(obj.BT03[i3].FullName, ImreadModes.Grayscale);
-                            if (BT03raw[i3] != null)
-                            {
-                                if (!BT03raw[i3].Empty())
-                                {
-                                    BT03row += BT03raw[i3].Rows;
-                                    BT03row -= ol[2];
-                                    BT03col = Math.Max(BT03col, BT03raw[i3].Cols);
-                                    endid03 = i3;
-                                }
-                                else
-                                {
-                                    break;
-                                }
+                                SLX03 = Cv2.ImRead(obj.BT03[0].FullName, ImreadModes.Grayscale);
+                                SLXmat.Add(SLX03);
                             }
                             else
                             {
-                                break;
+                                SLXmat.Add(null);
                             }
-                        }
-                        else
-                        {
-                            break;
-                        }
-                    }
-                    if (endid03 > -1)
-                    {
-                        if (BT03raw[0] != null)
-                        {
-                            BT03mat = new Mat(BT03row, BT03col, MatType.CV_8UC1, new Scalar(0));
-                            BT03mat[0, BT03raw[0].Rows, 0, BT03raw[0].Cols] = BT03raw[0];
-                            currow03 = BT03raw[0].Rows;
-                            for (int ii3 = 1; ii3 <= endid03; ii3++)
-                            {
-                                if (BT03raw[ii3] != null)
-                                {
-                                    BT03mat[currow03, currow03 + BT03raw[ii3].Rows - ol[2], 0, BT03raw[ii3].Cols] = BT03raw[ii3][ol[2], BT03raw[ii3].Rows, 0, BT03raw[ii3].Cols];
-                                    currow03 += BT03raw[ii3].Rows - ol[2];
-                                }
-                                else
-                                {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    
-                }
-                catch (Exception ex) { }
-                finally
-                {
-                    for (int iii3 = 0; iii3 < BT03raw.Length; iii3++)
-                    {
-                        if (BT03raw[iii3] != null)
-                        {
-                            BT03raw[iii3].Dispose();
                         }
                     }
                 }
-                //BT04
-                Mat[] BT04raw = { null, null, null, null };
-                int BT04col = 0;
-                int BT04row = ol[3];
-                int endid04 = -1;
-                int currow04 = 0;
-                try
+                else
                 {
-                    for (int i4 = 0; i4 < obj.BT04.Count; i4++)
-                    {
-                        if (obj.BT04[i4] != null)
-                        {
-                            BT04raw[i4] = Cv2.ImRead(obj.BT04[i4].FullName, ImreadModes.Grayscale);
-                            if (BT04raw[i4] != null)
-                            {
-                                if (!BT04raw[i4].Empty())
-                                {
-                                    BT04row += BT04raw[i4].Rows;
-                                    BT04row -= ol[3];
-                                    BT04col = Math.Max(BT04col, BT04raw[i4].Cols);
-                                    endid04 = i4;
-                                }
-                                else
-                                {
-                                    break;
-                                }
-                            }
-                            else
-                            {
-                                break;
-                            }
-                        }
-                        else
-                        {
-                            break;
-                        }
-                    }
-                    if (endid04 > -1)
-                    {
-                        if (BT04raw[0] != null)
-                        {
-                            BT04mat = new Mat(BT04row, BT04col, MatType.CV_8UC1, new Scalar(0));
-                            BT04mat[0, BT04raw[0].Rows, 0, BT04raw[0].Cols] = BT04raw[0];
-                            currow04 = BT04raw[0].Rows;
-                            for (int ii4 = 1; ii4 <= endid04; ii4++)
-                            {
-                                if (BT04raw[ii4] != null)
-                                {
-                                    BT04mat[currow04, currow04 + BT04raw[ii4].Rows - ol[3], 0, BT04raw[ii4].Cols] = BT04raw[ii4][ol[3], BT04raw[ii4].Rows, 0, BT04raw[ii4].Cols];
-                                    currow04 += BT04raw[ii4].Rows - ol[3];
-                                }
-                                else
-                                {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    
-                }
-                catch (Exception ex) { }
-                finally
-                {
-                    for (int iii4 = 0; iii4 < BT04raw.Length; iii4++)
-                    {
-                        if (BT04raw[iii4] != null)
-                        {
-                            BT04raw[iii4].Dispose();
-                        }
-                    }
-                }
-                //BT05
-                if (btncamcount == 5 || btncamcount == 6)
-                {
-                    Mat[] BT05raw = { null, null, null, null };
-                    int BT05col = 0;
-                    int BT05row = ol[4];
-                    int endid05 = -1;
-                    int currow05 = 0;
+                    //BT01
+                    Mat[] BT01raw = { null, null, null, null };
+                    int BT01col = 0;
+                    int BT01row = ol[0];
+                    int endid01 = -1;
+                    int currow01 = 0;
                     try
                     {
-                        for (int i5 = 0; i5 < obj.BT05.Count; i5++)
+                        for (int i1 = 0; i1 < obj.BT01.Count; i1++)
                         {
-                            if (obj.BT05[i5] != null)
+                            if (obj.BT01[i1] != null)
                             {
-                                BT05raw[i5] = Cv2.ImRead(obj.BT05[i5].FullName, ImreadModes.Grayscale);
-                                if (BT05raw[i5] != null)
+                                BT01raw[i1] = Cv2.ImRead(obj.BT01[i1].FullName, ImreadModes.Grayscale);
+                                if (BT01raw[i1] != null)
                                 {
-                                    if (!BT05raw[i5].Empty())
+                                    if (!BT01raw[i1].Empty())
                                     {
-                                        BT05row += BT05raw[i5].Rows;
-                                        BT05row -= ol[4];
-                                        BT05col = Math.Max(BT05col, BT05raw[i5].Cols);
-                                        endid05 = i5;
+                                        BT01row += BT01raw[i1].Rows;
+                                        BT01row -= ol[0];
+                                        BT01col = Math.Max(BT01col, BT01raw[i1].Cols);
+                                        endid01 = i1;
                                     }
                                     else
                                     {
@@ -7251,19 +7060,19 @@ namespace 存图助手标准版
                                 break;
                             }
                         }
-                        if (endid05 > -1)
+                        if (endid01 > -1)
                         {
-                            if (BT05raw[0] != null)
+                            if (BT01raw[0] != null)
                             {
-                                BT05mat = new Mat(BT05row, BT05col, MatType.CV_8UC1, new Scalar(0));
-                                BT05mat[0, BT05raw[0].Rows, 0, BT05raw[0].Cols] = BT05raw[0];
-                                currow05 = BT05raw[0].Rows;
-                                for (int ii5 = 1; ii5 <= endid05; ii5++)
+                                BT01mat = new Mat(BT01row, BT01col, MatType.CV_8UC1, new Scalar(0));
+                                BT01mat[0, BT01raw[0].Rows, 0, BT01raw[0].Cols] = BT01raw[0];
+                                currow01 = BT01raw[0].Rows;
+                                for (int ii1 = 1; ii1 <= endid01; ii1++)
                                 {
-                                    if (BT05raw[ii5] != null)
+                                    if (BT01raw[ii1] != null)
                                     {
-                                        BT05mat[currow05, currow05 + BT05raw[ii5].Rows - ol[4], 0, BT05raw[ii5].Cols] = BT05raw[ii5][ol[4], BT05raw[ii5].Rows, 0, BT05raw[ii5].Cols];
-                                        currow05 += BT05raw[ii5].Rows - ol[4];
+                                        BT01mat[currow01, currow01 + BT01raw[ii1].Rows - ol[0], 0, BT01raw[ii1].Cols] = BT01raw[ii1][ol[0], BT01raw[ii1].Rows, 0, BT01raw[ii1].Cols];
+                                        currow01 += BT01raw[ii1].Rows - ol[0];
                                     }
                                     else
                                     {
@@ -7272,43 +7081,39 @@ namespace 存图助手标准版
                                 }
                             }
                         }
-                        
                     }
                     catch (Exception ex) { }
                     finally
                     {
-                        for (int iii5 = 0; iii5 < BT05raw.Length; iii5++)
+                        for (int iii1 = 0; iii1 < BT01raw.Length; iii1++)
                         {
-                            if (BT05raw[iii5] != null)
+                            if (BT01raw[iii1] != null)
                             {
-                                BT05raw[iii5].Dispose();
+                                BT01raw[iii1].Dispose();
                             }
                         }
                     }
-                }
-                //BT06
-                if (btncamcount == 6)
-                {
-                    Mat[] BT06raw = { null, null, null, null };
-                    int BT06col = 0;
-                    int BT06row = ol[5];
-                    int endid06 = -1;
-                    int currow06 = 0;
+                    //BT02
+                    Mat[] BT02raw = { null, null, null, null };
+                    int BT02col = 0;
+                    int BT02row = ol[1];
+                    int endid02 = -1;
+                    int currow02 = 0;
                     try
                     {
-                        for (int i6 = 0; i6 < obj.BT06.Count; i6++)
+                        for (int i2 = 0; i2 < obj.BT02.Count; i2++)
                         {
-                            if (obj.BT06[i6] != null)
+                            if (obj.BT02[i2] != null)
                             {
-                                BT06raw[i6] = Cv2.ImRead(obj.BT06[i6].FullName, ImreadModes.Grayscale);
-                                if (BT06raw[i6] != null)
+                                BT02raw[i2] = Cv2.ImRead(obj.BT02[i2].FullName, ImreadModes.Grayscale);
+                                if (BT02raw[i2] != null)
                                 {
-                                    if (!BT06raw[i6].Empty())
+                                    if (!BT02raw[i2].Empty())
                                     {
-                                        BT06row += BT06raw[i6].Rows;
-                                        BT06row -= ol[5];
-                                        BT06col = Math.Max(BT06col, BT06raw[i6].Cols);
-                                        endid06 = i6;
+                                        BT02row += BT02raw[i2].Rows;
+                                        BT02row -= ol[1];
+                                        BT02col = Math.Max(BT02col, BT02raw[i2].Cols);
+                                        endid02 = i2;
                                     }
                                     else
                                     {
@@ -7325,19 +7130,19 @@ namespace 存图助手标准版
                                 break;
                             }
                         }
-                        if (endid06 > -1)
+                        if (endid02 > -1)
                         {
-                            if (BT06raw[0] != null)
+                            if (BT02raw[0] != null)
                             {
-                                BT06mat = new Mat(BT06row, BT06col, MatType.CV_8UC1, new Scalar(0));
-                                BT06mat[0, BT06raw[0].Rows, 0, BT06raw[0].Cols] = BT06raw[0];
-                                currow06 = BT06raw[0].Rows;
-                                for (int ii6 = 1; ii6 <= endid06; ii6++)
+                                BT02mat = new Mat(BT02row, BT02col, MatType.CV_8UC1, new Scalar(0));
+                                BT02mat[0, BT02raw[0].Rows, 0, BT02raw[0].Cols] = BT02raw[0];
+                                currow02 = BT02raw[0].Rows;
+                                for (int ii2 = 1; ii2 <= endid02; ii2++)
                                 {
-                                    if (BT06raw[ii6] != null)
+                                    if (BT02raw[ii2] != null)
                                     {
-                                        BT06mat[currow06, currow06 + BT06raw[ii6].Rows - ol[5], 0, BT06raw[ii6].Cols] = BT06raw[ii6][ol[5], BT06raw[ii6].Rows, 0, BT06raw[ii6].Cols];
-                                        currow06 += BT06raw[ii6].Rows - ol[5];
+                                        BT02mat[currow02, currow02 + BT02raw[ii2].Rows - ol[1], 0, BT02raw[ii2].Cols] = BT02raw[ii2][ol[1], BT02raw[ii2].Rows, 0, BT02raw[ii2].Cols];
+                                        currow02 += BT02raw[ii2].Rows - ol[1];
                                     }
                                     else
                                     {
@@ -7346,102 +7151,409 @@ namespace 存图助手标准版
                                 }
                             }
                         }
-                        
-                    }
-                    catch (Exception ex) { }
-                    finally
-                    {
-                        for (int iii6 = 0; iii6 < BT06raw.Length; iii6++)
-                        {
-                            if (BT06raw[iii6] != null)
-                            {
-                                BT06raw[iii6].Dispose();
-                            }
-                        }
-                    }
-                }
-                Mat[] BTmat = { BT01mat, BT02mat, BT03mat, BT04mat, BT05mat, BT06mat };
-                /*
-                Cv2.ImWrite("D:\\test\\BT01.jpg", BT01mat);
-                Cv2.ImWrite("D:\\test\\BT02.jpg", BT02mat);
-                Cv2.ImWrite("D:\\test\\BT03.jpg", BT03mat); 
-                Cv2.ImWrite("D:\\test\\BT04.jpg", BT04mat);
-                Cv2.ImWrite("D:\\test\\BT05.jpg", BT05mat);
-                Cv2.ImWrite("D:\\test\\BT06.jpg", BT06mat);
-                */
-                for (int i = BTmat.Length - 1; i > -1; i--)
-                {
-                    if (BTmat[i] != null && lastmat == null)
-                    { 
-                        if(!BTmat[i].Empty())
-                        {
-                            lastid = i;
-                            lastmat = BTmat[i];
-                            break;
-                        }
-                    }
-                }
-                /*
-                for (int i = obj.Images.Count - 1; i > -1; i--)
-                {
-                    if (obj.Images[i] != null && lastmat == null)
-                    {
 
-                        lastmat = Cv2.ImRead(obj.Images[i].FullName,ImreadModes.Grayscale);
-                        if (!lastmat.Empty())
+                    }
+                    catch (Exception ex) { }
+                    finally
+                    {
+                        for (int iii2 = 0; iii2 < BT02raw.Length; iii2++)
                         {
-                            lastid = i;
-                            //CurrentImageName = obj.Images[i].FullName;
-                            break;
-                        }
-                        else
-                        {
-                            lastmat.Dispose();
-                            lastmat = null;
+                            if (BT02raw[iii2] != null)
+                            {
+                                BT02raw[iii2].Dispose();
+                            }
                         }
                     }
-                }
-                */
-                if (lastmat != null)
-                {
-                    CurrentWarp = new Mat(lastmat.Rows, (int)((0.6 * btncamcount + 0.4) * lastmat.Cols), MatType.CV_8UC1,new Scalar(0));
-                    logcontent = "[" + DateTime.Now.ToString("yyyy/MM/dd HH:mm:ss.fff") + "] " + "StationName: " + StationName + "GroupID: " + GroupID + "当前图片:" + CurrentWarp.ToString();
-                    AddLog(logcontent, LogContentArray);
-                    CurrentWarp[0, lastmat.Rows, 0, lastmat.Cols] = lastmat;
-                    time++;
-                    for (int j = lastid; j > 0; j--)
+                    //BT03
+                    Mat[] BT03raw = { null, null, null, null };
+                    int BT03col = 0;
+                    int BT03row = ol[2];
+                    int endid03 = -1;
+                    int currow03 = 0;
+                    try
                     {
-                        Cv2.WarpPerspective(CurrentWarp, CurrentWarp, H[j - 1], CurrentWarp.Size());
-                        //NextMat = Cv2.ImRead(obj.Images[j - 1].FullName,ImreadModes.Grayscale);
-                        if (BTmat[j - 1] != null)
+                        for (int i3 = 0; i3 < obj.BT03.Count; i3++)
                         {
-                            if (!BTmat[j - 1].Empty())
+                            if (obj.BT03[i3] != null)
                             {
-                                for (int m = 0; m < Math.Min(CurrentWarp.Rows, BTmat[j - 1].Rows); m++)
+                                BT03raw[i3] = Cv2.ImRead(obj.BT03[i3].FullName, ImreadModes.Grayscale);
+                                if (BT03raw[i3] != null)
                                 {
-                                    for (int n = BTmat[j - 1].Cols - 100; n < BTmat[j - 1].Cols; n++)
+                                    if (!BT03raw[i3].Empty())
                                     {
-                                        if (CurrentWarp.At<byte>(m, n) > 10)
+                                        BT03row += BT03raw[i3].Rows;
+                                        BT03row -= ol[2];
+                                        BT03col = Math.Max(BT03col, BT03raw[i3].Cols);
+                                        endid03 = i3;
+                                    }
+                                    else
+                                    {
+                                        break;
+                                    }
+                                }
+                                else
+                                {
+                                    break;
+                                }
+                            }
+                            else
+                            {
+                                break;
+                            }
+                        }
+                        if (endid03 > -1)
+                        {
+                            if (BT03raw[0] != null)
+                            {
+                                BT03mat = new Mat(BT03row, BT03col, MatType.CV_8UC1, new Scalar(0));
+                                BT03mat[0, BT03raw[0].Rows, 0, BT03raw[0].Cols] = BT03raw[0];
+                                currow03 = BT03raw[0].Rows;
+                                for (int ii3 = 1; ii3 <= endid03; ii3++)
+                                {
+                                    if (BT03raw[ii3] != null)
+                                    {
+                                        BT03mat[currow03, currow03 + BT03raw[ii3].Rows - ol[2], 0, BT03raw[ii3].Cols] = BT03raw[ii3][ol[2], BT03raw[ii3].Rows, 0, BT03raw[ii3].Cols];
+                                        currow03 += BT03raw[ii3].Rows - ol[2];
+                                    }
+                                    else
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                    }
+                    catch (Exception ex) { }
+                    finally
+                    {
+                        for (int iii3 = 0; iii3 < BT03raw.Length; iii3++)
+                        {
+                            if (BT03raw[iii3] != null)
+                            {
+                                BT03raw[iii3].Dispose();
+                            }
+                        }
+                    }
+                    //BT04
+                    Mat[] BT04raw = { null, null, null, null };
+                    int BT04col = 0;
+                    int BT04row = ol[3];
+                    int endid04 = -1;
+                    int currow04 = 0;
+                    try
+                    {
+                        for (int i4 = 0; i4 < obj.BT04.Count; i4++)
+                        {
+                            if (obj.BT04[i4] != null)
+                            {
+                                BT04raw[i4] = Cv2.ImRead(obj.BT04[i4].FullName, ImreadModes.Grayscale);
+                                if (BT04raw[i4] != null)
+                                {
+                                    if (!BT04raw[i4].Empty())
+                                    {
+                                        BT04row += BT04raw[i4].Rows;
+                                        BT04row -= ol[3];
+                                        BT04col = Math.Max(BT04col, BT04raw[i4].Cols);
+                                        endid04 = i4;
+                                    }
+                                    else
+                                    {
+                                        break;
+                                    }
+                                }
+                                else
+                                {
+                                    break;
+                                }
+                            }
+                            else
+                            {
+                                break;
+                            }
+                        }
+                        if (endid04 > -1)
+                        {
+                            if (BT04raw[0] != null)
+                            {
+                                BT04mat = new Mat(BT04row, BT04col, MatType.CV_8UC1, new Scalar(0));
+                                BT04mat[0, BT04raw[0].Rows, 0, BT04raw[0].Cols] = BT04raw[0];
+                                currow04 = BT04raw[0].Rows;
+                                for (int ii4 = 1; ii4 <= endid04; ii4++)
+                                {
+                                    if (BT04raw[ii4] != null)
+                                    {
+                                        BT04mat[currow04, currow04 + BT04raw[ii4].Rows - ol[3], 0, BT04raw[ii4].Cols] = BT04raw[ii4][ol[3], BT04raw[ii4].Rows, 0, BT04raw[ii4].Cols];
+                                        currow04 += BT04raw[ii4].Rows - ol[3];
+                                    }
+                                    else
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                    }
+                    catch (Exception ex) { }
+                    finally
+                    {
+                        for (int iii4 = 0; iii4 < BT04raw.Length; iii4++)
+                        {
+                            if (BT04raw[iii4] != null)
+                            {
+                                BT04raw[iii4].Dispose();
+                            }
+                        }
+                    }
+                    //BT05
+                    if (btncamcount == 5 || btncamcount == 6)
+                    {
+                        Mat[] BT05raw = { null, null, null, null };
+                        int BT05col = 0;
+                        int BT05row = ol[4];
+                        int endid05 = -1;
+                        int currow05 = 0;
+                        try
+                        {
+                            for (int i5 = 0; i5 < obj.BT05.Count; i5++)
+                            {
+                                if (obj.BT05[i5] != null)
+                                {
+                                    BT05raw[i5] = Cv2.ImRead(obj.BT05[i5].FullName, ImreadModes.Grayscale);
+                                    if (BT05raw[i5] != null)
+                                    {
+                                        if (!BT05raw[i5].Empty())
                                         {
-                                            CurrentWarp.At<byte>(m, n) = (byte)((n - (BTmat[j - 1].Cols - 100)) * 0.01 * CurrentWarp.At<byte>(m, n) + (1 - (n - (BTmat[j - 1].Cols - 100)) * 0.01) * BTmat[j - 1].At<byte>(m, n));
+                                            BT05row += BT05raw[i5].Rows;
+                                            BT05row -= ol[4];
+                                            BT05col = Math.Max(BT05col, BT05raw[i5].Cols);
+                                            endid05 = i5;
                                         }
                                         else
                                         {
-                                            CurrentWarp.At<byte>(m, n) = BTmat[j - 1].At<byte>(m, n);
+                                            break;
                                         }
-
+                                    }
+                                    else
+                                    {
+                                        break;
                                     }
                                 }
-                                CurrentWarp[0, Math.Min(CurrentWarp.Rows, BTmat[j - 1].Rows), 0, BTmat[j - 1].Cols - 100] = BTmat[j - 1][0, Math.Min(CurrentWarp.Rows, BTmat[j - 1].Rows), 0, BTmat[j - 1].Cols - 100];
-                                //CurrentWarp[0, Math.Min(CurrentWarp.Rows,NextMat.Rows), 0, NextMat.Cols] = NextMat[0, Math.Min(CurrentWarp.Rows, NextMat.Rows), 0, NextMat.Cols];
-                                time++;
-                                //logcontent = "[" + DateTime.Now.ToString("yyyy/MM/dd HH:mm:ss.fff") + "] " + "StationName: " + StationName + "GroupID: " + GroupID + "当前图片:" + CurrentImageName;
-                                //AddLog(logcontent, LogContentArray);
+                                else
+                                {
+                                    break;
+                                }
+                            }
+                            if (endid05 > -1)
+                            {
+                                if (BT05raw[0] != null)
+                                {
+                                    BT05mat = new Mat(BT05row, BT05col, MatType.CV_8UC1, new Scalar(0));
+                                    BT05mat[0, BT05raw[0].Rows, 0, BT05raw[0].Cols] = BT05raw[0];
+                                    currow05 = BT05raw[0].Rows;
+                                    for (int ii5 = 1; ii5 <= endid05; ii5++)
+                                    {
+                                        if (BT05raw[ii5] != null)
+                                        {
+                                            BT05mat[currow05, currow05 + BT05raw[ii5].Rows - ol[4], 0, BT05raw[ii5].Cols] = BT05raw[ii5][ol[4], BT05raw[ii5].Rows, 0, BT05raw[ii5].Cols];
+                                            currow05 += BT05raw[ii5].Rows - ol[4];
+                                        }
+                                        else
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+
+                        }
+                        catch (Exception ex) { }
+                        finally
+                        {
+                            for (int iii5 = 0; iii5 < BT05raw.Length; iii5++)
+                            {
+                                if (BT05raw[iii5] != null)
+                                {
+                                    BT05raw[iii5].Dispose();
+                                }
                             }
                         }
-                        
                     }
-                    if ((long)(Now - obj.TimeStamp).TotalMilliseconds > Timeout)
+                    //BT06
+                    if (btncamcount == 6)
+                    {
+                        Mat[] BT06raw = { null, null, null, null };
+                        int BT06col = 0;
+                        int BT06row = ol[5];
+                        int endid06 = -1;
+                        int currow06 = 0;
+                        try
+                        {
+                            for (int i6 = 0; i6 < obj.BT06.Count; i6++)
+                            {
+                                if (obj.BT06[i6] != null)
+                                {
+                                    BT06raw[i6] = Cv2.ImRead(obj.BT06[i6].FullName, ImreadModes.Grayscale);
+                                    if (BT06raw[i6] != null)
+                                    {
+                                        if (!BT06raw[i6].Empty())
+                                        {
+                                            BT06row += BT06raw[i6].Rows;
+                                            BT06row -= ol[5];
+                                            BT06col = Math.Max(BT06col, BT06raw[i6].Cols);
+                                            endid06 = i6;
+                                        }
+                                        else
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    else
+                                    {
+                                        break;
+                                    }
+                                }
+                                else
+                                {
+                                    break;
+                                }
+                            }
+                            if (endid06 > -1)
+                            {
+                                if (BT06raw[0] != null)
+                                {
+                                    BT06mat = new Mat(BT06row, BT06col, MatType.CV_8UC1, new Scalar(0));
+                                    BT06mat[0, BT06raw[0].Rows, 0, BT06raw[0].Cols] = BT06raw[0];
+                                    currow06 = BT06raw[0].Rows;
+                                    for (int ii6 = 1; ii6 <= endid06; ii6++)
+                                    {
+                                        if (BT06raw[ii6] != null)
+                                        {
+                                            BT06mat[currow06, currow06 + BT06raw[ii6].Rows - ol[5], 0, BT06raw[ii6].Cols] = BT06raw[ii6][ol[5], BT06raw[ii6].Rows, 0, BT06raw[ii6].Cols];
+                                            currow06 += BT06raw[ii6].Rows - ol[5];
+                                        }
+                                        else
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+
+                        }
+                        catch (Exception ex) { }
+                        finally
+                        {
+                            for (int iii6 = 0; iii6 < BT06raw.Length; iii6++)
+                            {
+                                if (BT06raw[iii6] != null)
+                                {
+                                    BT06raw[iii6].Dispose();
+                                }
+                            }
+                        }
+                    }
+                    BTmat[0] = BT01mat;
+                    BTmat[1] = BT02mat;
+                    BTmat[2] = BT03mat;
+                    BTmat[3] = BT04mat;
+                    BTmat[4] = BT05mat;
+                    BTmat[5] = BT06mat;
+                    for (int i = BTmat.Length - 1; i > -1; i--)
+                    {
+                        if (BTmat[i] != null && lastmat == null)
+                        {
+                            if (!BTmat[i].Empty())
+                            {
+                                lastid = i;
+                                lastmat = BTmat[i];
+                                break;
+                            }
+                        }
+                    }
+                }
+                sw.Stop();
+                read_time = sw.ElapsedMilliseconds;
+                
+                if (lastmat != null || btncamcount <= 3)
+                {
+                    sw.Restart();
+                    if (lastmat != null)
+                    {
+                        CurrentWarp = new Mat(lastmat.Rows, (int)((0.6 * btncamcount + 0.4) * lastmat.Cols), MatType.CV_8UC1, new Scalar(0));
+                        logcontent = "[" + DateTime.Now.ToString("yyyy/MM/dd HH:mm:ss.fff") + "] " + "StationName: " + StationName + "GroupID: " + GroupID + "当前图片:" + CurrentWarp.ToString();
+                        AddLog(logcontent, LogContentArray);
+                        CurrentWarp[0, lastmat.Rows, 0, lastmat.Cols] = lastmat;
+                        time++;
+                        for (int j = lastid; j > 0; j--)
+                        {
+                            Cv2.WarpPerspective(CurrentWarp, CurrentWarp, H[j - 1], CurrentWarp.Size());
+                            //NextMat = Cv2.ImRead(obj.Images[j - 1].FullName,ImreadModes.Grayscale);
+                            if (BTmat[j - 1] != null)
+                            {
+                                if (!BTmat[j - 1].Empty())
+                                {
+                                    for (int m = 0; m < Math.Min(CurrentWarp.Rows, BTmat[j - 1].Rows); m++)
+                                    {
+                                        for (int n = BTmat[j - 1].Cols - 100; n < BTmat[j - 1].Cols; n++)
+                                        {
+                                            if (CurrentWarp.At<byte>(m, n) > 10)
+                                            {
+                                                CurrentWarp.At<byte>(m, n) = (byte)((n - (BTmat[j - 1].Cols - 100)) * 0.01 * CurrentWarp.At<byte>(m, n) + (1 - (n - (BTmat[j - 1].Cols - 100)) * 0.01) * BTmat[j - 1].At<byte>(m, n));
+                                            }
+                                            else
+                                            {
+                                                CurrentWarp.At<byte>(m, n) = BTmat[j - 1].At<byte>(m, n);
+                                            }
+
+                                        }
+                                    }
+                                    CurrentWarp[0, Math.Min(CurrentWarp.Rows, BTmat[j - 1].Rows), 0, BTmat[j - 1].Cols - 100] = BTmat[j - 1][0, Math.Min(CurrentWarp.Rows, BTmat[j - 1].Rows), 0, BTmat[j - 1].Cols - 100];
+                                    //CurrentWarp[0, Math.Min(CurrentWarp.Rows,NextMat.Rows), 0, NextMat.Cols] = NextMat[0, Math.Min(CurrentWarp.Rows, NextMat.Rows), 0, NextMat.Cols];
+                                    time++;
+                                    //logcontent = "[" + DateTime.Now.ToString("yyyy/MM/dd HH:mm:ss.fff") + "] " + "StationName: " + StationName + "GroupID: " + GroupID + "当前图片:" + CurrentImageName;
+                                    //AddLog(logcontent, LogContentArray);
+                                }
+                            }
+
+                        }
+                    }
+                    else if(btncamcount <= 3)
+                    {
+                        _stitchSemaphore.Wait();
+                        sw.Stop();
+                        wait_time = sw.ElapsedMilliseconds;
+                        sw.Restart();
+                        try
+                        {
+                            CurrentWarp = SLXStitcher.Stitch(SLXmat.ToArray(), slxCalib, SLX_BS_DPI);
+                        }
+                        catch { }
+                        finally 
+                        {
+                            _stitchSemaphore.Release();
+                        }
+                        if (CurrentWarp == null)
+                        {
+                            if (SLX01 != null)
+                            {
+                                CurrentWarp = SLX01;
+                            }
+                            else if (SLX02 != null)
+                            {
+                                CurrentWarp = SLX02;
+                            }
+                            else if (SLX03 != null)
+                            {
+                                CurrentWarp = SLX03;
+                            }
+                        }
+                    }
+                    sw.Stop();
+                    oper_time = sw.ElapsedMilliseconds;
+                    sw.Restart();
+                    if ((long)(Now - obj.TimeStamp).TotalMilliseconds > Timeout && CurrentWarp != null)
                     {
                         /*if (!Directory.Exists(obj.extCaptionDir))
                         {
@@ -7648,13 +7760,13 @@ namespace 存图助手标准版
                                 }
                                 if (!imgEncryptEnable)
                                 {
-                                    Cv2.ImWrite(local_fullname, CurrentWarpRGB, new ImageEncodingParam(ImwriteFlags.JpegQuality, 90));
+                                    Cv2.ImWrite(local_fullname, CurrentWarpRGB, new ImageEncodingParam(ImwriteFlags.JpegQuality, BTImgQuality));
                                 }
                                 else
                                 {
                                     //Stopwatch s = new Stopwatch();
                                     //s.Start();
-                                    EncryptMat(CurrentWarpRGB, local_fullname, new ImageEncodingParam(ImwriteFlags.JpegQuality, 90));
+                                    EncryptMat(CurrentWarpRGB, local_fullname, new ImageEncodingParam(ImwriteFlags.JpegQuality, BTImgQuality));
                                     //s.Stop();
                                     //long ss = s.ElapsedMilliseconds;
                                 }
@@ -7675,11 +7787,11 @@ namespace 存图助手标准版
                             ftp_fullname = obj.ftpDir + "\\" + obj.ftpFileNameHeader + delimiter + obj.ftpFileName;
                             if (!imgEncryptEnable)
                             {
-                                Cv2.ImWrite(local_fullname, CurrentWarp, new ImageEncodingParam(ImwriteFlags.JpegQuality, 90));
+                                Cv2.ImWrite(local_fullname, CurrentWarp, new ImageEncodingParam(ImwriteFlags.JpegQuality, BTImgQuality));
                             }
                             else
                             {
-                                EncryptMat(CurrentWarpRGB, local_fullname, new ImageEncodingParam(ImwriteFlags.JpegQuality, 90));
+                                EncryptMat(CurrentWarpRGB, local_fullname, new ImageEncodingParam(ImwriteFlags.JpegQuality, BTImgQuality));
                             }
                         }
                         if (System.IO.File.Exists(local_fullname))
@@ -7700,6 +7812,8 @@ namespace 存图助手标准版
                     {
                         flag = false;
                     }
+                    sw.Stop();
+                    save_time = sw.ElapsedMilliseconds;
                 }
                 else
                 {
@@ -7709,9 +7823,25 @@ namespace 存图助手标准版
             catch (Exception ex) { flag = false; }
             finally
             {
+                sw.Stop();
                 if (CurrentWarp != null)
                 {
-                    CurrentWarp.Dispose();
+                    if (CurrentWarp != SLX01 && CurrentWarp != SLX02 && CurrentWarp != SLX03)
+                    {
+                        CurrentWarp.Dispose();
+                    }
+                }
+                if (SLX01 != null)
+                {
+                    SLX01.Dispose();
+                }
+                if (SLX02 != null)
+                {
+                    SLX02.Dispose();
+                }
+                if (SLX03 != null)
+                {
+                    SLX03.Dispose();
                 }
                 if (CurrentWarpRGB != null)
                 {
@@ -7885,17 +8015,43 @@ namespace 存图助手标准版
                         }
                         if ((((long)(Now - BottomStitchArray[i].TimeStamp).TotalMilliseconds > Timeout) || ((long)(Now - BottomStitchArray[i].TimeStamp).TotalMilliseconds > BottomStitchTimeOut && (!extCaptionEnable || BottomStitchArray[i].extDescription != ""))) && !BottomStitchArray[i].handled)
                         {
-                            Stopwatch sw = new Stopwatch();
-                            sw.Start();
-                            logcontent = "[" + DateTime.Now.ToString("yyyy/MM/dd HH:mm:ss.fff") + "] " + "StationName: " + StationName + "GroupID: " + GroupID + "开始底面拼图！";
-                            AddLog(logcontent, LogContentArray);
-                            bool HandleOK = HandlePic(BottomStitchArray[i], BottomCamCount, LogContentArray, StationName, GroupID, overlap, BottomStitchTimeOut);
-                            sw.Stop();
-                            logcontent = "[" + DateTime.Now.ToString("yyyy/MM/dd HH:mm:ss.fff") + "] " + "StationName: " + StationName + "GroupID: " + GroupID + "底面拼图耗时:" + sw.ElapsedMilliseconds + "ms!";
-                            AddLog(logcontent, LogContentArray);
-                            if (HandleOK)
+                            long read_time = 0;
+                            long oper_time = 0;
+                            long save_time = 0;
+                            long wait_time = 0;
+                            if (false)
                             {
-                                BottomStitchArray[i].handled = true;
+                                lock (SLXStitchLock)
+                                {
+                                    
+                                    Stopwatch sw = new Stopwatch();
+                                    sw.Start();
+                                    logcontent = "[" + DateTime.Now.ToString("yyyy/MM/dd HH:mm:ss.fff") + "] " + "StationName: " + StationName + "GroupID: " + GroupID + "开始底面拼图！";
+                                    AddLog(logcontent, LogContentArray);
+                                    bool HandleOK = HandlePic(BottomStitchArray[i], BottomCamCount, LogContentArray, StationName, GroupID, overlap, BottomStitchTimeOut, out read_time, out oper_time, out save_time, out wait_time);
+                                    sw.Stop();
+                                    logcontent = "[" + DateTime.Now.ToString("yyyy/MM/dd HH:mm:ss.fff") + "] " + "StationName: " + StationName + "GroupID: " + GroupID + "底面拼图耗时: " + sw.ElapsedMilliseconds + "ms!" + "读取: " + read_time + "ms!" + "等待: " + wait_time + "ms!" + "处理: " + oper_time + "ms!" + "保存: " + save_time + "ms!";
+                                    AddLog(logcontent, LogContentArray);
+                                    if (HandleOK)
+                                    {
+                                        BottomStitchArray[i].handled = true;
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                Stopwatch sw = new Stopwatch();
+                                sw.Start();
+                                logcontent = "[" + DateTime.Now.ToString("yyyy/MM/dd HH:mm:ss.fff") + "] " + "StationName: " + StationName + "GroupID: " + GroupID + "开始底面拼图！";
+                                AddLog(logcontent, LogContentArray);
+                                bool HandleOK = HandlePic(BottomStitchArray[i], BottomCamCount, LogContentArray, StationName, GroupID, overlap, BottomStitchTimeOut, out read_time, out oper_time, out save_time, out wait_time);
+                                sw.Stop();
+                                logcontent = "[" + DateTime.Now.ToString("yyyy/MM/dd HH:mm:ss.fff") + "] " + "StationName: " + StationName + "GroupID: " + GroupID + "底面拼图耗时: " + sw.ElapsedMilliseconds + "ms!" + "读取: " + read_time + "ms!" + "等待: " + wait_time + "ms!" + "处理: " + oper_time + "ms!" + "保存: " + save_time + "ms!";
+                                AddLog(logcontent, LogContentArray);
+                                if (HandleOK)
+                                {
+                                    BottomStitchArray[i].handled = true;
+                                }
                             }
                         }
                     }
@@ -14655,8 +14811,12 @@ namespace 存图助手标准版
                 catch (Exception ex) { }
             }
         }
-        public void DrawCaptionOpencv(FileInfo File, string description,string local_fullname, string pos,bool drawborder, calObject calobj, double parcelHeight, bool isUP, OpenCvSharp.Rect rect, int imgQuality)
+        public void DrawCaptionOpencv(FileInfo File, string description,string local_fullname, string pos,bool drawborder, calObject calobj, double parcelHeight, bool isUP, OpenCvSharp.Rect rect, int imgQuality, out long prep_time, out long caption_time, out long save_time)
         {
+            prep_time = 0;
+            caption_time = 0;
+            save_time = 0;
+            Stopwatch sw = new Stopwatch();
             Mat srcImg = null;
             string[] des = Regex.Split(description, "\r\n");
             int x = 50;
@@ -14710,9 +14870,13 @@ namespace 存图助手标准版
                     File.Refresh();
                     if ((File.Extension.ToLower() == ".bmp" || File.Extension.ToLower() == ".jpg") && File.Exists)
                     {
+                        sw.Restart();
                         srcImg = Cv2.ImRead(File.FullName);
+                        sw.Stop();
+                        prep_time = sw.ElapsedMilliseconds;
                         if (!srcImg.Empty())
                         {
+                            sw.Restart();
                             if (rect.Width != 0 && rect.Height != 0)
                             {
                                 Cv2.Rectangle(srcImg, rect, Scalar.Red, 2, LineTypes.Link8);
@@ -14746,6 +14910,9 @@ namespace 存图助手标准版
                                 Cv2.Line(srcImg, new OpenCvSharp.Point(x3, y3), new OpenCvSharp.Point(x4, y4), new Scalar(0, 255, 0), (int)(srcImg.Cols / 1000));
                                 Cv2.Line(srcImg, new OpenCvSharp.Point(x4, y4), new OpenCvSharp.Point(x1, y1), new Scalar(0, 255, 0), (int)(srcImg.Cols / 1000));
                             }
+                            sw.Stop();
+                            caption_time = sw.ElapsedMilliseconds;
+                            sw.Restart();
                             if (!imgEncryptEnable)
                             {
                                 Cv2.ImWrite(local_fullname, srcImg, new ImageEncodingParam(ImwriteFlags.JpegQuality, imgQuality));
@@ -14754,6 +14921,8 @@ namespace 存图助手标准版
                             {
                                 EncryptMat(srcImg, local_fullname, new ImageEncodingParam(ImwriteFlags.JpegQuality, imgQuality));
                             }
+                            sw.Stop();
+                            save_time = sw.ElapsedMilliseconds;
                         }
                     }
                 }
@@ -14892,8 +15061,12 @@ namespace 存图助手标准版
                 
             }
         }
-        public void DrawCaptionGDI(FileInfo File, string description, string local_fullname, string pos, bool drawborder, calObject calobj, double parcelHeight, bool isUP, OpenCvSharp.Rect rect, EncoderParameters ep)
+        public void DrawCaptionGDI(FileInfo File, string description, string local_fullname, string pos, bool drawborder, calObject calobj, double parcelHeight, bool isUP, OpenCvSharp.Rect rect, EncoderParameters ep,out long prep_time, out long caption_time, out long save_time)
         {
+            prep_time = 0;
+            caption_time = 0;
+            save_time = 0;
+            Stopwatch sw = new Stopwatch();
             Image newImage = null;
             Image image = null;
             Graphics g = null;
@@ -14958,7 +15131,11 @@ namespace 存图助手标准版
                     File.Refresh();
                     if ((File.Extension.ToLower() == ".bmp" || File.Extension.ToLower() == ".jpg") && File.Exists)
                     {
+                        sw.Restart();
                         image = System.Drawing.Image.FromFile(File.FullName, false);
+                        sw.Stop();
+                        prep_time = sw.ElapsedMilliseconds; 
+                        sw.Restart();
                         newImage = new Bitmap(image.Width, image.Height, PixelFormat.Format24bppRgb);
                         g = Graphics.FromImage(newImage);     
                         g.DrawImage(image, 0, 0, image.Width, image.Height);
@@ -15001,6 +15178,9 @@ namespace 存图助手标准版
                         }
                         g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.HighSpeed;
                         g.CompositingQuality = System.Drawing.Drawing2D.CompositingQuality.HighSpeed;
+                        sw.Stop();
+                        caption_time = sw.ElapsedMilliseconds;
+                        sw.Restart();
                         if (!imgEncryptEnable)
                         {
                             newImage.Save(local_fullname, ImageCodecInfo.GetImageEncoders().FirstOrDefault(j => j.MimeType == "image/jpeg"), ep);
@@ -15009,6 +15189,8 @@ namespace 存图助手标准版
                         {
                             EncryptImage(newImage, local_fullname, ImageCodecInfo.GetImageEncoders().FirstOrDefault(j => j.MimeType == "image/jpeg"), ep);
                         }
+                        sw.Stop();
+                        save_time = sw.ElapsedMilliseconds;
                     }
                 }
             }
@@ -15225,598 +15407,7 @@ namespace 存图助手标准版
                 }
             }
         }
-        /*public void AddCaptionInThreadMethod(object folderobj)
-        {
-            AddCaptionInThreads(folderobj);
-        }*/
-        /*
-        public void AddCaptionInThreads(object folderobj, bool ManualEnable = false)
-        {
-            string folder = folderobj.ToString();
-            while (true)
-            {
-                try
-                {
-                    if (captionEnable || ManualEnable)
-                    {
-                        //var ep = new EncoderParameters(1);
-                        //ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 70L);
-                        if (!Directory.Exists(folder))
-                        {
-                            Directory.CreateDirectory(folder);
-                        }
-                        DirectoryInfo directoryinfo = new DirectoryInfo(folder);
-                        FileInfo[] Files = directoryinfo.GetFiles();
-                        string ftpFolder = ftp_temp_url1;
-                        string logcontent = "";
-                        ArrayList LogContentArray = null;
-                        CogImageFileTool mImageFileTool = mImageFileTool1;
-                        if (folder == caption_url1)
-                        {
-                            ftpFolder = ftp_temp_url1;
-                            mImageFileTool = mImageFileTool1;
-                        }
-                        else if (folder == caption_url2)
-                        {
-                            ftpFolder = ftp_temp_url2;
-                            mImageFileTool = mImageFileTool2;
-                        }
-                        else if (folder == caption_url3)
-                        {
-                            ftpFolder = ftp_temp_url3;
-                            mImageFileTool = mImageFileTool3;
-                        }
-                        else if (folder == caption_url4)
-                        {
-                            ftpFolder = ftp_temp_url4;
-                            mImageFileTool = mImageFileTool4;
-                        }
-                        else if (folder == caption_url5)
-                        {
-                            ftpFolder = ftp_temp_url5;
-                            mImageFileTool = mImageFileTool5;
-                        }
-                        else
-                        {
-                            ftpFolder = ftp_temp_url1;
-                            mImageFileTool = mImageFileTool1;
-                        }
-                        foreach (FileInfo file in Files)
-                        {
-                            try
-                            {
-                                if ((DateTime.Now - file.CreationTime).TotalMilliseconds >= 800)
-                                {
-                                    MasterImage master = null;
-                                    FileInfo fileInfo = null;//加完水印的图片
-                                    bool drawOK = false;
-                                    string StorageRoot = StorageRoot1;
-                                    ArrayList HttpArray = HTTPArraySta1_1; ;
-                                    Object HttpArrayLock = HTTPArraySta1_1Lock;
-                                    Object HttpInfoLock = HTTPInfoSta1_1Lock;
-                                    string N0 = "0";
-                                    string N1 = "xx";
-                                    string N2 = "xx";
-                                    string N3 = "xx";
-                                    string N4 = "xx";
-                                    string N5 = "xx";
-                                    string N6 = "xx";
-                                    string N7 = "xx";
-                                    string N8 = "xx";
-                                    string N9 = "xx";
-                                    string N10 = "xx";
-                                    string N11 = "xx";
-                                    string N12 = "1";
-                                    string N13 = "";//外部水印信息
-                                    string extension = file.Extension;
-                                    int N0pos;
-                                    int N1pos;
-                                    int N2pos;
-                                    int N3pos;
-                                    int N4pos;
-                                    int N5pos;
-                                    int N6pos;
-                                    int N7pos;
-                                    int N8pos;
-                                    int N9pos;
-                                    int N10pos;
-                                    int N11pos;
-                                    int N12pos;//StationNo.
-                                    int N13pos;
-                                    int extpos;
-                                    DateTime Timestamp = file.CreationTime;
-                                    DateTime TriggerTimestamp = file.CreationTime;
-                                    ArrayList name = new ArrayList();
-                                    calObject calobj = cal1_1;
-                                    if ((N0pos = file.Name.IndexOf("_0,")) > -1) { name.Add(N0pos); };
-                                    if ((N1pos = file.Name.IndexOf("_1,")) > -1) { name.Add(N1pos); };
-                                    if ((N2pos = file.Name.IndexOf("_2,")) > -1) { name.Add(N2pos); };
-                                    if ((N3pos = file.Name.IndexOf("_3,")) > -1) { name.Add(N3pos); };
-                                    if ((N4pos = file.Name.IndexOf("_4,")) > -1) { name.Add(N4pos); };
-                                    if ((N5pos = file.Name.IndexOf("_5,")) > -1) { name.Add(N5pos); };
-                                    if ((N6pos = file.Name.IndexOf("_6,")) > -1) { name.Add(N6pos); };
-                                    if ((N7pos = file.Name.IndexOf("_7,")) > -1) { name.Add(N7pos); };
-                                    if ((N8pos = file.Name.IndexOf("_8,")) > -1) { name.Add(N8pos); };
-                                    if ((N9pos = file.Name.IndexOf("_9,")) > -1) { name.Add(N9pos); };
-                                    if ((N10pos = file.Name.IndexOf("_10,")) > -1) { name.Add(N10pos); };
-                                    if ((N11pos = file.Name.IndexOf("_11,")) > -1) { name.Add(N11pos); };
-                                    if ((N12pos = file.Name.IndexOf("_12,")) > -1) { name.Add(N12pos); };
-                                    if ((N13pos = file.Name.IndexOf("_13,")) > -1) { name.Add(N13pos); };
-                                    if ((extpos = file.Name.LastIndexOf(file.Extension)) > -1) { name.Add(extpos); };
-                                    name.Sort();
-                                    if (name.IndexOf(N0pos) < name.Count - 1 && (name[name.IndexOf(N0pos) + 1] is int) && name.IndexOf(N0pos) > -1)
-                                    {
-                                        int next = (int)name[name.IndexOf(N0pos) + 1];
-                                        N0 = file.Name.Substring(N0pos + 3, next - N0pos - 3);
-                                    }
-                                    if (name.IndexOf(N1pos) < name.Count - 1 && (name[name.IndexOf(N1pos) + 1] is int) && name.IndexOf(N1pos) > -1)
-                                    {
-                                        int next = (int)name[name.IndexOf(N1pos) + 1];
-                                        N1 = file.Name.Substring(N1pos + 3, next - N1pos - 3);
-                                    }
-                                    if (name.IndexOf(N2pos) < name.Count - 1 && (name[name.IndexOf(N2pos) + 1] is int) && name.IndexOf(N2pos) > -1)
-                                    {
-                                        int next = (int)name[name.IndexOf(N2pos) + 1];
-                                        N2 = file.Name.Substring(N2pos + 3, next - N2pos - 3);
-                                    }
-                                    if (name.IndexOf(N3pos) < name.Count - 1 && (name[name.IndexOf(N3pos) + 1] is int) && name.IndexOf(N3pos) > -1)
-                                    {
-                                        int next = (int)name[name.IndexOf(N3pos) + 1];
-                                        N3 = file.Name.Substring(N3pos + 3, next - N3pos - 3);
-                                    }
-                                    if (name.IndexOf(N4pos) < name.Count - 1 && (name[name.IndexOf(N4pos) + 1] is int) && name.IndexOf(N4pos) > -1)
-                                    {
-                                        int next = (int)name[name.IndexOf(N4pos) + 1];
-                                        N4 = file.Name.Substring(N4pos + 3, next - N4pos - 3);
-                                    }
-                                    if (name.IndexOf(N5pos) < name.Count - 1 && (name[name.IndexOf(N5pos) + 1] is int) && name.IndexOf(N5pos) > -1)
-                                    {
-                                        int next = (int)name[name.IndexOf(N5pos) + 1];
-                                        N5 = file.Name.Substring(N5pos + 3, next - N5pos - 3);
-                                    }
-                                    if (name.IndexOf(N6pos) < name.Count - 1 && (name[name.IndexOf(N6pos) + 1] is int) && name.IndexOf(N6pos) > -1)
-                                    {
-                                        int next = (int)name[name.IndexOf(N6pos) + 1];
-                                        N6 = file.Name.Substring(N6pos + 3, next - N6pos - 3);
-                                    }
-                                    if (name.IndexOf(N7pos) < name.Count - 1 && (name[name.IndexOf(N7pos) + 1] is int) && name.IndexOf(N7pos) > -1)
-                                    {
-                                        int next = (int)name[name.IndexOf(N7pos) + 1];
-                                        N7 = file.Name.Substring(N7pos + 3, next - N7pos - 3);
-                                    }
-                                    if (name.IndexOf(N8pos) < name.Count - 1 && (name[name.IndexOf(N8pos) + 1] is int) && name.IndexOf(N8pos) > -1)
-                                    {
-                                        int next = (int)name[name.IndexOf(N8pos) + 1];
-                                        N8 = file.Name.Substring(N8pos + 3, next - N8pos - 3);
-                                    }
-                                    if (name.IndexOf(N9pos) < name.Count - 1 && (name[name.IndexOf(N9pos) + 1] is int) && name.IndexOf(N9pos) > -1)
-                                    {
-                                        int next = (int)name[name.IndexOf(N9pos) + 1];
-                                        N9 = file.Name.Substring(N9pos + 3, next - N9pos - 3);
-                                    }
-                                    if (name.IndexOf(N10pos) < name.Count - 1 && (name[name.IndexOf(N10pos) + 1] is int) && name.IndexOf(N10pos) > -1)
-                                    {
-                                        int next = (int)name[name.IndexOf(N10pos) + 1];
-                                        N10 = file.Name.Substring(N10pos + 4, next - N10pos - 4);
-                                    }
-                                    if (name.IndexOf(N11pos) < name.Count - 1 && (name[name.IndexOf(N11pos) + 1] is int) && name.IndexOf(N11pos) > -1)
-                                    {
-                                        int next = (int)name[name.IndexOf(N11pos) + 1];
-                                        N11 = file.Name.Substring(N11pos + 4, next - N11pos - 4);
-                                    }
-                                    if (name.IndexOf(N12pos) < name.Count - 1 && (name[name.IndexOf(N12pos) + 1] is int) && name.IndexOf(N12pos) > -1)
-                                    {
-                                        int next = (int)name[name.IndexOf(N12pos) + 1];
-                                        N12 = file.Name.Substring(N12pos + 4, next - N12pos - 4);
-                                    }
-                                    if (name.IndexOf(N13pos) < name.Count - 1 && (name[name.IndexOf(N13pos) + 1] is int) && name.IndexOf(N13pos) > -1)
-                                    {
-                                        int next = (int)name[name.IndexOf(N13pos) + 1];
-                                        N13 = file.Name.Substring(N13pos + 4, next - N13pos - 4);
-                                    }
-
-                                    string ext0 = "";
-                                    string ext1 = "";
-                                    string ext2 = "";
-                                    string ext3 = "";
-                                    string ext4 = "";
-                                    string ext5 = "";
-                                    string ext6 = "";
-                                    string ext7 = "";
-                                    string ext8 = "";
-                                    string ext9 = "";
-
-                                    if (N13 != null)
-                                    {
-                                        string[] items = N13.Split(';');
-                                        if (items.Length >= 1)
-                                        {
-                                            ext0 = items[0];
-                                        }
-                                        if (items.Length >= 2)
-                                        {
-                                            ext1 = items[1];
-                                        }
-                                        if (items.Length >= 3)
-                                        {
-                                            ext2 = items[2];
-                                        }
-                                        if (items.Length >= 4)
-                                        {
-                                            ext3 = items[3];
-                                        }
-                                        if (items.Length >= 5)
-                                        {
-                                            ext4 = items[4];
-                                        }
-                                        if (items.Length >= 6)
-                                        {
-                                            ext5 = items[5];
-                                        }
-                                        if (items.Length >= 7)
-                                        {
-                                            ext6 = items[6];
-                                        }
-                                        if (items.Length >= 8)
-                                        {
-                                            ext7 = items[7];
-                                        }
-                                        if (items.Length >= 9)
-                                        {
-                                            ext8 = items[8];
-                                        }
-                                        if (items.Length >= 10)
-                                        {
-                                            ext9 = items[9];
-                                        }
-                                    }
-
-                                    string timestamptext = SorterTimeStampFormat;
-                                    timestamptext = timestamptext.Replace("#N7", N7).Replace("#N8", N8).Replace("#N9", N9).Replace("#N10", N10).Replace("#N11", N11);
-                                    timestamptext = timestamptext.Replace("#N0", N0).Replace("#N1", N1.Replace("Master", "").Replace("master", "")).Replace("#N2", N2).Replace("#N3", N3).Replace("#N4", N4).Replace("#N5", N5).Replace("#N6", N6);
-                                    timestamptext = timestamptext.Replace("#None", "");
-                                    if (timestamptext != "" && timestamptext != "xx")
-                                    {
-                                        try
-                                        {
-                                            TriggerTimestamp = DateTime.ParseExact(timestamptext, "yyyyMMddHHmmssfff", CultureInfo.InvariantCulture);
-                                        }
-                                        catch (Exception ex)
-                                        {
-                                            TriggerTimestamp = file.CreationTime;
-                                        }
-                                    }
-                                    string pos = "";
-                                    pos = PosFormat;
-                                    pos = pos.Replace("#N7", N7).Replace("#N8", N8).Replace("#N9", N9).Replace("#N10", N10).Replace("#N11", N11);
-                                    pos = pos.Replace("#N0", N0).Replace("#N1", N1.Replace("Master", "").Replace("master", "")).Replace("#N2", N2).Replace("#N3", N3).Replace("#N4", N4).Replace("#N5", N5).Replace("#N6", N6);
-                                    pos = pos.Replace("#None", "");
-                                    int dimNo = 1;
-                                    string[] posstring = pos.Split(';');
-                                    if (posstring.Length == 13)
-                                    {
-                                        if (posstring[0] == "0")
-                                        {
-                                            dimNo = 1;
-                                        }
-                                        else if (posstring[0] == "1")
-                                        {
-                                            dimNo = 2;
-                                        }
-                                    }
-                                    switch (N12)
-                                    {
-                                        case "1":
-                                            StorageRoot = StorageRoot1;
-                                            LogContentArray = LogContentArray1;
-                                            if (dimNo == 1)
-                                            {
-                                                calobj = cal1_1;
-                                            }
-                                            else
-                                            {
-                                                calobj = cal1_2;
-                                            }
-                                            if (Convert.ToInt64(N0) % 2 == 0)
-                                            {
-                                                HttpArray = HTTPArraySta1_1;
-                                                HttpArrayLock = HTTPArraySta1_1Lock;
-                                                HttpInfoLock = HTTPInfoSta1_1Lock;
-                                            }
-                                            else
-                                            {
-                                                HttpArray = HTTPArraySta1_2;
-                                                HttpArrayLock = HTTPArraySta1_2Lock;
-                                                HttpInfoLock = HTTPInfoSta1_2Lock;
-                                            }
-                                            break;
-                                        case "2":
-                                            StorageRoot = StorageRoot2;
-                                            LogContentArray = LogContentArray2;
-                                            if (dimNo == 1)
-                                            {
-                                                calobj = cal2_1;
-                                            }
-                                            else
-                                            {
-                                                calobj = cal2_2;
-                                            }
-                                            if (Convert.ToInt64(N0) % 2 == 0)
-                                            {
-                                                HttpArray = HTTPArraySta2_1;
-                                                HttpArrayLock = HTTPArraySta2_1Lock;
-                                                HttpInfoLock = HTTPInfoSta2_1Lock;
-                                            }
-                                            else
-                                            {
-                                                HttpArray = HTTPArraySta2_2;
-                                                HttpArrayLock = HTTPArraySta2_2Lock;
-                                                HttpInfoLock = HTTPInfoSta2_2Lock;
-                                            }
-                                            break;
-                                        case "3":
-                                            StorageRoot = StorageRoot3;
-                                            LogContentArray = LogContentArray3;
-                                            if (dimNo == 1)
-                                            {
-                                                calobj = cal3_1;
-                                            }
-                                            else
-                                            {
-                                                calobj = cal3_2;
-                                            }
-                                            if (Convert.ToInt64(N0) % 2 == 0)
-                                            {
-                                                HttpArray = HTTPArraySta3_1;
-                                                HttpArrayLock = HTTPArraySta3_1Lock;
-                                                HttpInfoLock = HTTPInfoSta3_1Lock;
-                                            }
-                                            else
-                                            {
-                                                HttpArray = HTTPArraySta3_2;
-                                                HttpArrayLock = HTTPArraySta3_2Lock;
-                                                HttpInfoLock = HTTPInfoSta3_2Lock;
-                                            }
-                                            break;
-                                        case "4":
-                                            StorageRoot = StorageRoot4;
-                                            LogContentArray = LogContentArray4;
-                                            if (dimNo == 1)
-                                            {
-                                                calobj = cal4_1;
-                                            }
-                                            else
-                                            {
-                                                calobj = cal4_2;
-                                            }
-                                            if (Convert.ToInt64(N0) % 2 == 0)
-                                            {
-                                                HttpArray = HTTPArraySta4_1;
-                                                HttpArrayLock = HTTPArraySta4_1Lock;
-                                                HttpInfoLock = HTTPInfoSta4_1Lock;
-                                            }
-                                            else
-                                            {
-                                                HttpArray = HTTPArraySta4_2;
-                                                HttpArrayLock = HTTPArraySta4_2Lock;
-                                                HttpInfoLock = HTTPInfoSta4_2Lock;
-                                            }
-                                            break;
-                                        default:
-                                            StorageRoot = StorageRoot1;
-                                            LogContentArray = LogContentArray1;
-                                            if (dimNo == 1)
-                                            {
-                                                calobj = cal1_1;
-                                            }
-                                            else
-                                            {
-                                                calobj = cal1_2;
-                                            }
-                                            HttpArray = HTTPArraySta1_1;
-                                            HttpArrayLock = HTTPArraySta1_1Lock;
-                                            HttpInfoLock = HTTPInfoSta1_1Lock;
-                                            break;
-                                    }
-                                    string Year = TriggerTimestamp.ToString("yyyy");
-                                    string Month = TriggerTimestamp.ToString("MM");
-                                    string Day = TriggerTimestamp.ToString("dd");
-                                    string Hour = TriggerTimestamp.ToString("HH");
-                                    string Minute = TriggerTimestamp.ToString("mm");
-                                    string Second = TriggerTimestamp.ToString("ss");
-                                    string Millisecond = TriggerTimestamp.ToString("fff");
-                                    string DirName = string.Join(@"\", SubFolders) + "\\";
-                                    string FullDir = "";
-                                    string FileName = FileNameFormat + extension;
-                                    string FtpFileName = FtpFileNameFormat + extension;
-                                    //string HttpFileName = HttpFileNameFormat + extension;
-                                    Regex MultiSlash = new Regex("\\\\{2,}");
-                                    Regex MultiSpace = new Regex("");
-                                    Regex Multibar = new Regex("~{2,}");
-                                    Regex Startbar = new Regex("^~");
-                                    Regex Endbar = new Regex("~$");
-
-                                    FtpFileName = FtpFileName.Replace("#N7", N7).Replace("#N8", N8).Replace("#N9", N9).Replace("#N10", N10).Replace("#N11", N11);
-                                    FtpFileName = FtpFileName.Replace("#N0", N0).Replace("#N1", N1.Replace("Master", "").Replace("master", "")).Replace("#N2", N2).Replace("#N3", N3).Replace("#N4", N4).Replace("#N5", N5).Replace("#N6", N6);
-                                    FtpFileName = FtpFileName.Replace("#yyyy", Year).Replace("#MM", Month).Replace("#dd", Day).Replace("#HH", Hour).Replace("#mm", Minute).Replace("#ss", Second).Replace("#fff", Millisecond);
-                                    FtpFileName = FtpFileName.Replace(@"/", "").Replace(@"\", "").Replace(@":", "").Replace(@"*", "").Replace(@"?", "").Replace("\"", "").Replace(@"<", "").Replace(@">", "").Replace(@"|", "");
-
-                                    DirName = DirName.Replace("#None", "").Replace("#N7", N7).Replace("#N8", N8).Replace("#N9", N9).Replace("#N10", N10).Replace("#N11", N11);
-                                    DirName = DirName.Replace("#N0", N0).Replace("#N1", N1.Replace("Master", "").Replace("master", "")).Replace("#N2", N2).Replace("#N3", N3).Replace("#N4", N4).Replace("#N5", N5).Replace("#N6", N6);
-                                    DirName = DirName.Replace("#yyyy", Year).Replace("#MM", Month).Replace("#dd", Day).Replace("#HH", Hour).Replace("#mm", Minute).Replace("#ss", Second).Replace("#fff", Millisecond);
-                                    DirName = DirName.Replace(@"/", @"\").Replace(@":", "").Replace(@"*", "").Replace(@"?", "").Replace("\"", "").Replace(@"<", "").Replace(@">", "").Replace(@"|", "");
-
-                                    FileName = FileName.Replace("#N7", N7).Replace("#N8", N8).Replace("#N9", N9).Replace("#N10", N10).Replace("#N11", N11);
-                                    FileName = FileName.Replace("#N0", N0).Replace("#N1", N1.Replace("Master", "").Replace("master", "")).Replace("#N2", N2).Replace("#N3", N3).Replace("#N4", N4).Replace("#N5", N5).Replace("#N6", N6);
-                                    FileName = FileName.Replace("#yyyy", Year).Replace("#MM", Month).Replace("#dd", Day).Replace("#HH", Hour).Replace("#mm", Minute).Replace("#ss", Second).Replace("#fff", Millisecond);
-                                    FileName = FileName.Replace(@"/", "").Replace(@"\", "").Replace(@":", "").Replace(@"*", "").Replace(@"?", "").Replace("\"", "").Replace(@"<", "").Replace(@">", "").Replace(@"|", "");
-
-                                    string temp_filename_header = FtpSubFolder1 + "~" + FtpSubFolder2 + "~" + FtpSubFolder3 + "~" + FtpSubFolder4 + "~" + FtpSubFolder5;
-                                    temp_filename_header = temp_filename_header.Replace("#None", "").Replace("#N7", N7).Replace("#N8", N8).Replace("#N9", N9).Replace("#N10", N10).Replace("#N11", N11);
-                                    temp_filename_header = temp_filename_header.Replace("#N0", N0).Replace("#N1", N1.Replace("Master", "").Replace("master", "")).Replace("#N2", N2).Replace("#N3", N3).Replace("#N4", N4).Replace("#N5", N5).Replace("#N6", N6);
-                                    temp_filename_header = temp_filename_header.Replace("#yyyy", Year).Replace("#MM", Month).Replace("#dd", Day).Replace("#HH", Hour).Replace("#mm", Minute).Replace("#ss", Second).Replace("#fff", Millisecond);
-                                    temp_filename_header = temp_filename_header.Replace(@"/", "~").Replace(@"\", "~").Replace(@":", "").Replace(@"*", "").Replace(@"?", "").Replace("\"", "").Replace(@"<", "").Replace(@">", "").Replace(@"|", "");
-
-
-                                    string result = SorterResultFormat;
-                                    result = result.Replace("#N7", N7).Replace("#N8", N8).Replace("#N9", N9).Replace("#N10", N10).Replace("#N11", N11);
-                                    result = result.Replace("#N0", N0).Replace("#N1", N1.Replace("Master", "").Replace("master", "")).Replace("#N2", N2).Replace("#N3", N3).Replace("#N4", N4).Replace("#N5", N5).Replace("#N6", N6);
-                                    result = result.Replace("#None", "GR");
-                                    string description = "";
-                                    description = CaptionFormat;
-                                    description = description.Replace("#N7", N7).Replace("#N8", N8).Replace("#N9", N9).Replace("#N10", N10).Replace("#N11", N11);
-                                    description = description.Replace("#N0", N0).Replace("#N1", N1.Replace("Master", "").Replace("master", "")).Replace("#N2", N2).Replace("#N3", N3).Replace("#N4", N4).Replace("#N5", N5).Replace("#N6", N6);
-                                    description = description.Replace("#yyyy", Year).Replace("#MM", Month).Replace("#dd", Day).Replace("#HH", Hour).Replace("#mm", Minute).Replace("#ss", Second).Replace("#fff", Millisecond);
-                                    description = description.Replace("#EXT0", ext0).Replace("#EXT1", ext1).Replace("#EXT2", ext2).Replace("#EXT3", ext3);
-                                    description = description.Replace("#EXT4", ext4).Replace("#EXT5", ext5).Replace("#EXT6", ext6).Replace("#EXT7", ext7);
-                                    description = description.Replace("#EXT8", ext8).Replace("#EXT9", ext9);
-                                    if (NoReadAnalysisEnable)
-                                    {
-                                        string NoReadReason = "N/A";
-                                        if (result == "NR")
-                                        {
-                                            //logcontent = "[" + DateTime.Now.ToString("yyyy/MM/dd HH:mm:ss.fff") + "] " + "文件: " + file.FullName + " Starting No Read Analysis!";
-                                            //AddLog(logcontent, LogContentArray);
-                                            NoReadReason = NoReadAnalyzeFromFile(file, mImageFileTool, LogContentArray, file.FullName);
-                                            //logcontent = "[" + DateTime.Now.ToString("yyyy/MM/dd HH:mm:ss.fff") + "] " + "文件: " + file.FullName + " Finished No Read Analysis!";
-                                            //AddLog(logcontent, LogContentArray);
-                                        }
-                                        description = description.Replace("#ANA", NoReadReason);
-                                        string NoReadReasonPath = NoReadReason.Replace(@"/", "").Replace(@"\", "").Replace(@":", "").Replace(@"*", "").Replace(@"?", "").Replace("\"", "").Replace(@"<", "").Replace(@">", "").Replace(@"|", "");
-                                        if (NoReadReason != "N/A")
-                                        {
-                                            FtpFileName = FtpFileName.Replace("#ANA", NoReadReasonPath);
-                                            temp_filename_header = temp_filename_header.Replace("#ANA", NoReadReasonPath);
-                                            DirName = DirName.Replace("#ANA", NoReadReasonPath);
-                                            FileName = FileName.Replace("#ANA", NoReadReasonPath);
-                                        }
-                                        else
-                                        {
-                                            FtpFileName = FtpFileName.Replace("#ANA", "NA");
-                                            temp_filename_header = temp_filename_header.Replace("#ANA", "");
-                                            DirName = DirName.Replace("#ANA", "");
-                                            FileName = FileName.Replace("#ANA", "NA");
-                                        }
-                                    }
-                                    else
-                                    {
-                                        description = description.Replace("#ANA", "N/A");
-                                        FtpFileName = FtpFileName.Replace("#ANA", "NA");
-                                        temp_filename_header = temp_filename_header.Replace("#ANA", "");
-                                        DirName = DirName.Replace("#ANA", "");
-                                        FileName = FileName.Replace("#ANA", "NA");
-
-                                    }
-                                    temp_filename_header = Multibar.Replace(temp_filename_header, "~");
-                                    temp_filename_header = Startbar.Replace(temp_filename_header, "");
-                                    temp_filename_header = Endbar.Replace(temp_filename_header, "");
-                                    FullDir = StorageRoot + "\\" + DirName;
-                                    FullDir = FullDir.Replace(@"/", @"\").Replace(@"*", "").Replace(@"?", "").Replace("\"", "").Replace(@"<", "").Replace(@">", "").Replace(@"|", "");
-                                    FullDir = MultiSlash.Replace(FullDir, "\\");//本地路径
-                                    string local_fullname = FullDir + FileName;//本地文件全名含路径
-                                    string ftp_fullname = ftpFolder + "\\" + temp_filename_header + delimiter + FtpFileName;//ftp文件夹中文件全名含路径
-                                    if (!Directory.Exists(ftpFolder))
-                                    {
-                                        Directory.CreateDirectory(ftpFolder);
-                                    }
-                                    if (!Directory.Exists(FullDir))
-                                    {
-                                        Directory.CreateDirectory(FullDir);
-                                    }
-                                    if (!System.IO.File.Exists(local_fullname))
-                                    {
-                                        Stopwatch sw = new Stopwatch();
-                                        sw.Start();
-                                        bool drawborder = false;
-                                        if (N1.StartsWith("UP"))
-                                        {
-                                            drawborder = true;
-                                        }
-                                        else
-                                        {
-                                            drawborder = false;
-                                        }
-                                        try
-                                        {
-                                            if (allowChinese)
-                                            {
-                                                DrawCaptionGDI(file, description, local_fullname, pos, drawborder, calobj);
-                                            }
-                                            else
-                                            {
-                                                DrawCaptionOpencv(file, description, local_fullname, pos, drawborder, calobj);
-                                            }
-                                            if (System.IO.File.Exists(local_fullname))
-                                            {
-                                                fileInfo = new FileInfo(local_fullname);
-                                                if (upload)
-                                                {
-                                                    fileInfo.CopyTo(ftp_fullname, false);
-                                                }
-                                            }
-                                            sw.Stop();
-                                            logcontent = "[" + DateTime.Now.ToString("yyyy/MM/dd HH:mm:ss.fff") + "] " + "文件名: " + FileName + "水印: " + sw.ElapsedMilliseconds + "ms";
-                                            AddLog(logcontent, LogContentArray);
-                                        }
-                                        catch (Exception ex)
-                                        {
-                                            string s = ex.StackTrace;
-                                            string str = ex.Message;
-                                        }
-                                    }
-                                    if (System.IO.File.Exists(local_fullname))
-                                    {
-                                        try
-                                        {
-                                            file.Delete();
-                                        }
-                                        catch (Exception ex) { }
-                                    }
-                                    if (httpUpload)
-                                    {
-                                        if (N1.StartsWith("UP") && fileInfo != null)
-                                        {
-                                            int MstIndex = -1;
-                                            lock (HttpArrayLock)
-                                            {
-                                                MstIndex = FindMstIndex(N0, HttpArray);
-                                                if (MstIndex > -1)
-                                                {
-                                                    master = HttpArray[MstIndex] as MasterImage;
-                                                }
-                                            }
-                                            if (MstIndex < 0)
-                                            {
-                                                master = new MasterImage(N0, N2, N3, N4, N5, N6, N7, N8, N9, N10, N11, Timestamp, TriggerTimestamp);
-                                                lock (HttpArrayLock)
-                                                {
-                                                    HttpArray.Add(master);
-                                                }
-                                                logcontent = "[" + DateTime.Now.ToString("yyyy/MM/dd HH:mm:ss.fff") + "] " + "GroupID: " + master.N0 + " added to httpArray! " + file.Name + " is the current file!";
-                                                AddLog(logcontent, LogContentArray);
-                                            }
-                                            if (master != null && fileInfo != null && master.Images.Count == 0)
-                                            {
-                                                lock (HttpInfoLock)
-                                                {
-                                                    master.Images.Add(fileInfo);
-                                                    master.ImageTime.Add(TriggerTimestamp);
-                                                    master.BcrName.Add(N1);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            catch (Exception ex) { }
-                        }
-                    }
-                }
-                catch { }
-                Thread.Sleep(1000);
-            }
-        }
-        */
+        
        
         public void AddCaption(string folder)
         {
@@ -15833,7 +15424,7 @@ namespace 存图助手标准版
             ArrayList LogContentArray = null;
             long yolotime = 0;
             Stopwatch sw = new Stopwatch();
-            sw.Start();
+            
 #if FEATURE_VPRO
             CogImageFileTool mImageFileTool = mImageFileTool1;
             if (folder == caption_url1)
@@ -15901,6 +15492,10 @@ namespace 存图助手标准版
                 {
                     if ((DateTime.Now - file.CreationTime).TotalMilliseconds >= 800)
                     {
+                        sw.Restart();
+                        long prep_time = 0;
+                        long caption_time = 0;
+                        long save_time = 0;
                         MasterImage master = null;
                         FileInfo fileInfo = null;//加完水印的图片
                         bool drawOK = false;
@@ -16039,7 +15634,7 @@ namespace 存图助手标准版
                         string ext7 = "";
                         string ext8 = "";
                         string ext9 = "";
-
+                        
                         if (N13 != null)
                         {
                             string[] items = N13.Split(';');
@@ -16089,6 +15684,7 @@ namespace 存图助手标准版
                         timestamptext = timestamptext.Replace("#N7", N7).Replace("#N8", N8).Replace("#N9", N9).Replace("#N10", N10).Replace("#N11", N11);
                         timestamptext = timestamptext.Replace("#N0", N0).Replace("#N1", N1.Replace("Master", "").Replace("master", "")).Replace("#N2", N2).Replace("#N3", N3).Replace("#N4", N4).Replace("#N5", N5).Replace("#N6", N6);
                         timestamptext = timestamptext.Replace("#None", "");
+                        
                         if (timestamptext != "" && timestamptext != "xx")
                         {
                             try
@@ -16118,6 +15714,7 @@ namespace 存图助手标准版
                                 dimNo = 2;
                             }
                         }
+                       
                         switch (N12)
                         {
                             case "1":
@@ -16306,6 +15903,7 @@ namespace 存图助手标准版
                         rect.Y = 0;
                         rect.Width = 0;
                         rect.Height = 0;
+                        
                         if (NoReadAnalysisEnable)
                         {
                             string NoReadReason = "N/A";
@@ -16385,6 +15983,7 @@ namespace 存图助手标准版
                             FileName = FileName.Replace("#ANA", "NA");
 
                         }
+                        
                         temp_filename_header = Multibar.Replace(temp_filename_header, "~");
                         temp_filename_header = Startbar.Replace(temp_filename_header, "");
                         temp_filename_header = Endbar.Replace(temp_filename_header, "");
@@ -16418,7 +16017,7 @@ namespace 存图助手标准版
                             }
                             try
                             {
-
+                                
                                 if (allowChinese)
                                 {
                                     EncoderParameters ep = new EncoderParameters(1);
@@ -16435,7 +16034,7 @@ namespace 存图助手标准版
                                     {
                                         DrawCaptionGDI(srcImg, description, local_fullname, pos, drawborder, calobj);
                                     }*/
-                                    DrawCaptionGDI(file, description, local_fullname, pos, drawborder, calobj, parcelHeight, isUP, rect, ep);
+                                    DrawCaptionGDI(file, description, local_fullname, pos, drawborder, calobj, parcelHeight, isUP, rect, ep, out prep_time, out caption_time, out save_time);
                                 }
                                 else
                                 {
@@ -16448,7 +16047,7 @@ namespace 存图助手标准版
                                     {
                                         imgQuality = NRImgQuality;
                                     }
-                                    DrawCaptionOpencv(file, description, local_fullname, pos, drawborder, calobj, parcelHeight, isUP, rect, imgQuality);
+                                    DrawCaptionOpencv(file, description, local_fullname, pos, drawborder, calobj, parcelHeight, isUP, rect, imgQuality, out prep_time, out caption_time, out save_time);
                                 }
                                 if (System.IO.File.Exists(local_fullname))
                                 {
@@ -16459,7 +16058,7 @@ namespace 存图助手标准版
                                     }
                                 }
                                 sw.Stop();
-                                logcontent = "[" + DateTime.Now.ToString("yyyy/MM/dd HH:mm:ss.fff") + "] " + "文件名: " + FileName + "水印: " + sw.ElapsedMilliseconds + "ms 未读取分析: " + yolotime + "ms";
+                                logcontent = "[" + DateTime.Now.ToString("yyyy/MM/dd HH:mm:ss.fff") + "] " + "文件名: " + FileName + "总水印时间: " + sw.ElapsedMilliseconds + "ms 读取图片: " + prep_time + "ms 处理: "+ caption_time + "ms 保存: " + save_time + "ms 未读取分析: " + yolotime + "ms";
                                 AddLog(logcontent, LogContentArray);
                             }
                             catch (Exception ex)
@@ -17827,10 +17426,10 @@ namespace 存图助手标准版
                 label39.Text = "体积重量信息：";
                 label40.Text = "(格式：长;宽;高;重量)";
                 label41.Text = "多代码分隔符：";
-                label42.Text = "DMBS数量：";
-                label43.Text = "DMBS数量：";
-                label44.Text = "DMBS数量：";
-                label45.Text = "DMBS数量：";
+                label42.Text = "底扫数量：";
+                label43.Text = "底扫数量：";
+                label44.Text = "底扫数量：";
+                label45.Text = "底扫数量：";
                 label46.Text = "供包台区域：";
                 label47.Text = "供包台区域：";
                 label48.Text = "供包台区域：";
@@ -18011,10 +17610,10 @@ namespace 存图助手标准版
                 label39.Text = "W&SInfo：";
                 label40.Text = "(Format：L;W;H;Weight)";
                 label41.Text = "Delimiter：";
-                label42.Text = "DMBSCnt：";
-                label43.Text = "DMBSCnt：";
-                label44.Text = "DMBSCnt：";
-                label45.Text = "DMBSCnt：";
+                label42.Text = "BSCnt：";
+                label43.Text = "BSCnt：";
+                label44.Text = "BSCnt：";
+                label45.Text = "BSCnt：";
                 label46.Text = "Inductor：";
                 label47.Text = "Inductor：";
                 label48.Text = "Inductor：";

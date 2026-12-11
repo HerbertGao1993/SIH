@@ -38,21 +38,29 @@ namespace Calib
 
         public static SLXCalibrationResult LoadFromFile(string filePath)
         {
-            string json = File.ReadAllText(filePath);
-            var result = JsonConvert.DeserializeObject<SLXCalibrationResult>(json);
-
-            if (result?.Cameras != null)
+            if (System.IO.File.Exists(filePath))
             {
-                foreach (var cam in result.Cameras)
+                try
                 {
-                    if (cam != null)
+                    string json = File.ReadAllText(filePath);
+                    var result = JsonConvert.DeserializeObject<SLXCalibrationResult>(json);
+
+                    if (result?.Cameras != null)
                     {
-                        cam.CommonA = result.A;
-                        cam.CommonB = result.B;
+                        foreach (var cam in result.Cameras)
+                        {
+                            if (cam != null)
+                            {
+                                cam.CommonA = result.A;
+                                cam.CommonB = result.B;
+                            }
+                        }
                     }
+                    return result;
                 }
+                catch { }
             }
-            return result;
+            return null;
         }
     }
 }
